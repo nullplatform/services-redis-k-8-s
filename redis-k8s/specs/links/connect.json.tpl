@@ -18,8 +18,8 @@
       "properties": {
         "redis_host": {
           "type": "string",
-          "title": "REDIS_HOST",
-          "description": "In-cluster DNS name of the Redis instance (exported as env var)",
+          "title": "Host",
+          "description": "In-cluster DNS name of the Redis instance, exported as <SERVICE_SLUG>_REDIS_HOST",
           "export": true,
           "visibleOn": ["read"],
           "editableOn": [],
@@ -27,8 +27,8 @@
         },
         "redis_port": {
           "type": "string",
-          "title": "REDIS_PORT",
-          "description": "Redis port (exported as env var)",
+          "title": "Port",
+          "description": "Redis port, exported as <SERVICE_SLUG>_REDIS_PORT",
           "export": true,
           "visibleOn": ["read"],
           "editableOn": [],
@@ -36,8 +36,8 @@
         },
         "redis_auth": {
           "type": "string",
-          "title": "REDIS_AUTH",
-          "description": "Redis password, only when the service requires one (delivered as a secret env var)",
+          "title": "Password",
+          "description": "Redis password, only when the service requires one, exported as the secret <SERVICE_SLUG>_REDIS_AUTH",
           "export": {"type": "environment_variable", "secret": true},
           "secret": true,
           "visibleOn": [],

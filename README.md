@@ -2,8 +2,8 @@
 
 Nullplatform **dependency service** that runs a **Redis cache inside the Kubernetes cluster** of the agent:
 one Deployment and one ClusterIP Service per service instance, no cloud resource involved. Linked
-applications receive `REDIS_HOST`, `REDIS_PORT` and, when the instance requires a password, the secret
-`REDIS_AUTH`.
+applications receive `<SLUG>_REDIS_HOST`, `<SLUG>_REDIS_PORT` and, when the instance requires a password, the
+secret `<SLUG>_REDIS_AUTH`, where `<SLUG>` is the service's slug in upper case.
 
 ## What it does
 
@@ -21,13 +21,15 @@ applications receive `REDIS_HOST`, `REDIS_PORT` and, when the instance requires 
 ## Links
 
 **Connect** (`unique`: one per application) hands the connection to the application through the link's
-exported attributes, so nullplatform injects them as environment variables and removes them on unlink:
+exported attributes, so nullplatform injects them as environment variables and removes them on unlink.
+nullplatform names each variable `<service slug>_<attribute>` in upper case, so a service `orders-cache`
+delivers `ORDERS_CACHE_REDIS_HOST`, and two Redis services linked to one application never collide:
 
 | Variable | Value |
 | :---- | :---- |
-| `REDIS_HOST` | `<resource name>.<namespace>.svc.cluster.local` |
-| `REDIS_PORT` | `6379` |
-| `REDIS_AUTH` | The password, as a secret variable. Only when the instance requires one |
+| `<SLUG>_REDIS_HOST` | `<resource name>.<namespace>.svc.cluster.local` |
+| `<SLUG>_REDIS_PORT` | `6379` |
+| `<SLUG>_REDIS_AUTH` | The password, as a secret variable. Only when the instance requires one |
 
 The application must run in the **same cluster** as the instance: the host is a cluster-internal DNS name.
 

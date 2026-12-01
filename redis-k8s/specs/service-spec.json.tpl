@@ -54,7 +54,7 @@
         "require_auth": {
           "type": "boolean",
           "title": "Require password",
-          "description": "Redis gets a random password, delivered to linked applications as the secret REDIS_AUTH. Fixed after creation: recreate the service to switch.",
+          "description": "Redis gets a random password, delivered to linked applications as the secret <SERVICE_SLUG>_REDIS_AUTH. Fixed after creation: recreate the service to switch.",
           "default": true,
           "editableOn": ["create"],
           "visibleOn": ["create", "read"]

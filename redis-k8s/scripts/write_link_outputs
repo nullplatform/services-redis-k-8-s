@@ -1,6 +1,6 @@
 #!/bin/bash
 # Hands the connection to the linked application through the link's exported attributes:
-# nullplatform injects REDIS_HOST, REDIS_PORT and (secret) REDIS_AUTH, and removes them on unlink.
+# nullplatform injects <SLUG>_REDIS_HOST, <SLUG>_REDIS_PORT and (secret) <SLUG>_REDIS_AUTH, and removes them on unlink.
 set -euo pipefail
 
 : "${LINK_ID:?LINK_ID is required}" "${REDIS_PORT:?REDIS_PORT is required}"
@@ -21,4 +21,4 @@ ATTRS=$(jq -n \
   | if $auth != "" then . + {redis_auth: $auth} else . end')
 
 np link patch --id "$LINK_ID" --body "$(jq -n --argjson attrs "$ATTRS" '{attributes: $attrs}')" >/dev/null
-echo "Link $LINK_ID: REDIS_HOST=$REDIS_HOST REDIS_PORT=$REDIS_PORT REDIS_AUTH=$([ -n "${REDIS_AUTH:-}" ] && echo '****' || echo 'not set')"
+echo "Link $LINK_ID: redis_host=$REDIS_HOST redis_port=$REDIS_PORT redis_auth=$([ -n "${REDIS_AUTH:-}" ] && echo '****' || echo 'not set')"
