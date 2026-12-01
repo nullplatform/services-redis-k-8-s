@@ -1,0 +1,24 @@
+#!/bin/bash
+# Hands the connection to the linked application through the link's exported attributes:
+# nullplatform injects REDIS_HOST, REDIS_PORT and (secret) REDIS_AUTH, and removes them on unlink.
+set -euo pipefail
+
+: "${LINK_ID:?LINK_ID is required}" "${REDIS_PORT:?REDIS_PORT is required}"
+if [ -z "${REDIS_HOST:-}" ]; then
+  echo "ERROR: the service has no redis_host yet; wait for its creation to finish" >&2
+  exit 1
+fi
+if [ "${REQUIRE_AUTH:-false}" = "true" ] && [ -z "${REDIS_AUTH:-}" ]; then
+  echo "ERROR: the service requires a password but none is stored on it" >&2
+  exit 1
+fi
+
+ATTRS=$(jq -n \
+  --arg host "$REDIS_HOST" \
+  --arg port "$REDIS_PORT" \
+  --arg auth "${REDIS_AUTH:-}" \
+  '{redis_host: $host, redis_port: $port}
+  | if $auth != "" then . + {redis_auth: $auth} else . end')
+
+np link patch --id "$LINK_ID" --body "$(jq -n --argjson attrs "$ATTRS" '{attributes: $attrs}')" >/dev/null
+echo "Link $LINK_ID: REDIS_HOST=$REDIS_HOST REDIS_PORT=$REDIS_PORT REDIS_AUTH=$([ -n "${REDIS_AUTH:-}" ] && echo '****' || echo 'not set')"

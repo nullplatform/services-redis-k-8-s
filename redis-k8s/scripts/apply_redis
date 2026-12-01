@@ -1,0 +1,83 @@
+#!/bin/bash
+# Renders and applies the instance: Secret (when it requires a password), Deployment and ClusterIP Service.
+set -euo pipefail
+
+for req in K8S_NAME K8S_NAMESPACE SERVICE_ID REDIS_IMAGE REDIS_PORT OUTPUT_DIR; do
+  if [ -z "${!req:-}" ]; then
+    echo "ERROR: $req is required to render the Redis manifests" >&2
+    exit 1
+  fi
+done
+
+REQUIRE_AUTH="${REQUIRE_AUTH:-false}"
+if [ "$REQUIRE_AUTH" = "true" ] && [ -z "${REDIS_AUTH:-}" ]; then
+  echo "ERROR: REDIS_AUTH is required when the service requires a password" >&2
+  exit 1
+fi
+
+# The password reaches redis-server from the Secret, never from the manifest or the command line.
+REDIS_AUTH_ARGS=""
+REDIS_AUTH_ENV=""
+if [ "$REQUIRE_AUTH" = "true" ]; then
+  # Literal text for the manifest: the container's shell expands $REDIS_PASSWORD, not this one.
+  # shellcheck disable=SC2016,SC2089
+  REDIS_AUTH_ARGS=' --requirepass "$REDIS_PASSWORD"'
+  REDIS_AUTH_ENV=$(printf '%s\n' \
+    "          env:" \
+    "            - name: REDIS_PASSWORD" \
+    "              valueFrom:" \
+    "                secretKeyRef:" \
+    "                  name: ${K8S_NAME}" \
+    "                  key: redis-password")
+  REDIS_AUTH_ENV+=$'\n'
+fi
+
+export K8S_NAME K8S_NAMESPACE SERVICE_ID REDIS_AUTH REDIS_IMAGE REDIS_PORT MAXMEMORY MAXMEMORY_POLICY
+# shellcheck disable=SC2090  # exported for awk's ENVIRON, never word-split by this shell
+export CPU_REQUEST CPU_LIMIT MEMORY_REQUEST MEMORY_LIMIT REDIS_AUTH_ARGS REDIS_AUTH_ENV
+
+# Replaces only the ${VAR} names listed here; anything else is left as is and caught below.
+# shellcheck disable=SC2016  # a literal "${" is what we look for
+PLACEHOLDER='\${'
+render() {
+  awk '
+  BEGIN {
+    n = split("K8S_NAME K8S_NAMESPACE SERVICE_ID REDIS_AUTH REDIS_IMAGE REDIS_PORT MAXMEMORY MAXMEMORY_POLICY CPU_REQUEST CPU_LIMIT MEMORY_REQUEST MEMORY_LIMIT REDIS_AUTH_ARGS REDIS_AUTH_ENV", vars, " ")
+  }
+  {
+    for (i = 1; i <= n; i++) {
+      gsub("\\$\\{" vars[i] "\\}", ENVIRON[vars[i]])
+    }
+    print
+  }' "$1" > "$2"
+  # "$REDIS_PASSWORD" (no braces) is left for the container shell on purpose.
+  if grep -q "$PLACEHOLDER" "$2"; then
+    echo "ERROR: unreplaced placeholders in $(basename "$1"):" >&2
+    grep -n "$PLACEHOLDER" "$2" >&2
+    exit 1
+  fi
+}
+
+mkdir -p "$OUTPUT_DIR/manifests"
+RENDERED="$OUTPUT_DIR/manifests/redis.yaml"
+render "$SERVICE_PATH/manifests/redis.yaml.tpl" "$RENDERED"
+
+if ! kubectl get namespace "$K8S_NAMESPACE" >/dev/null 2>&1; then
+  echo "Creating namespace $K8S_NAMESPACE"
+  kubectl create namespace "$K8S_NAMESPACE"
+fi
+
+if [ "$REQUIRE_AUTH" = "true" ]; then
+  SECRET_RENDERED="$OUTPUT_DIR/manifests/secret.yaml"
+  render "$SERVICE_PATH/manifests/secret.yaml.tpl" "$SECRET_RENDERED"
+  kubectl apply -f "$SECRET_RENDERED"
+  rm -f "$SECRET_RENDERED"
+fi
+# A size change edits the pod template (resources, maxmemory), so apply rolls the pod by
+# itself; the password never changes after create, so nothing else needs a restart.
+kubectl apply -f "$RENDERED"
+
+echo "Waiting for deployment/$K8S_NAME to be ready..."
+kubectl rollout status "deployment/$K8S_NAME" -n "$K8S_NAMESPACE" --timeout=180s
+
+echo "Redis ready: $K8S_NAME in $K8S_NAMESPACE (image=$REDIS_IMAGE limits=${CPU_LIMIT}/${MEMORY_LIMIT} maxmemory=$MAXMEMORY require_auth=$REQUIRE_AUTH)"

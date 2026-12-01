@@ -1,0 +1,8 @@
+steps:
+  - name: read
+    type: script
+    script: |
+      #!/bin/bash
+      set -euo pipefail
+      RESULTS=$(echo "$CONTEXT" | jq -c '.service.attributes // {} | {size, redis_host, redis_port}')
+      np service action update --results "$RESULTS" >/dev/null

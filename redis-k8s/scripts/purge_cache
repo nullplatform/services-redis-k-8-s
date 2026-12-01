@@ -1,0 +1,26 @@
+#!/bin/bash
+# FLUSHALL on the instance. The password is read inside the container, from its own env.
+set -euo pipefail
+
+if [ -z "${K8S_NAME:-}" ]; then
+  echo "ERROR: the service has no resource_name; was it created?" >&2
+  exit 1
+fi
+
+POD=$(kubectl get pod -n "$K8S_NAMESPACE" -l "app.kubernetes.io/instance=${K8S_NAME}" \
+  --field-selector=status.phase=Running -o jsonpath='{.items[0].metadata.name}')
+if [ -z "$POD" ]; then
+  echo "ERROR: no running Redis pod for $K8S_NAME in $K8S_NAMESPACE" >&2
+  exit 1
+fi
+
+if [ "${REQUIRE_AUTH:-false}" = "true" ]; then
+  # REDISCLI_AUTH keeps the password off the command line (and out of redis-cli's warning).
+  # shellcheck disable=SC2016  # expanded by the container shell
+  kubectl exec -n "$K8S_NAMESPACE" "$POD" -c redis -- sh -c 'REDISCLI_AUTH="$REDIS_PASSWORD" redis-cli FLUSHALL'
+else
+  kubectl exec -n "$K8S_NAMESPACE" "$POD" -c redis -- redis-cli FLUSHALL
+fi
+
+np service action update --results "$(jq -n --arg status "FLUSHALL ok on $POD" '{status: $status}')" >/dev/null
+echo "Cache purged on $POD"

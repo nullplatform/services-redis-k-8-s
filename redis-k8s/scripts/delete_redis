@@ -1,0 +1,14 @@
+#!/bin/bash
+# Removes the instance's Deployment, Service and Secret. Idempotent; the namespace stays.
+set -euo pipefail
+
+if [ -n "${K8S_NAME:-}" ]; then
+  kubectl delete service,deployment,secret "$K8S_NAME" -n "$K8S_NAMESPACE" --ignore-not-found=true
+else
+  # The create failed before the name was stored: clean up by label.
+  echo "No resource name stored on the service; deleting by label nullplatform.com/service-id=$SERVICE_ID"
+  kubectl delete service,deployment,secret -n "$K8S_NAMESPACE" \
+    -l "nullplatform.com/service-id=${SERVICE_ID}" --ignore-not-found=true
+fi
+
+echo "Redis resources deleted (namespace $K8S_NAMESPACE kept)"

@@ -1,0 +1,47 @@
+steps:
+  - name: build context
+    type: script
+    file: $SERVICE_PATH/scripts/build_context
+    output:
+      - name: SERVICE_ID
+        type: environment
+      - name: SERVICE_SLUG
+        type: environment
+      - name: ACTION_ID
+        type: environment
+      - name: LINK_ID
+        type: environment
+      - name: OUTPUT_DIR
+        type: environment
+      - name: REQUIRE_AUTH
+        type: environment
+      - name: REDIS_AUTH
+        type: environment
+      - name: SIZE
+        type: environment
+      - name: K8S_NAMESPACE
+        type: environment
+      - name: K8S_NAME
+        type: environment
+      - name: REDIS_HOST
+        type: environment
+      - name: REDIS_IMAGE
+        type: environment
+      - name: REDIS_PORT
+        type: environment
+      - name: MAXMEMORY_POLICY
+        type: environment
+      - name: CPU_REQUEST
+        type: environment
+      - name: CPU_LIMIT
+        type: environment
+      - name: MEMORY_REQUEST
+        type: environment
+      - name: MEMORY_LIMIT
+        type: environment
+      - name: MAXMEMORY
+        type: environment
+
+  - name: restart redis
+    type: script
+    file: $SERVICE_PATH/scripts/restart_redis
