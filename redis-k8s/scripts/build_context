@@ -37,8 +37,12 @@ if [ "$ACTION_TYPE" = "create" ] && [ -z "$LINK_ID" ]; then
   IS_SERVICE_CREATE=true
 fi
 if [ "$IS_SERVICE_CREATE" = "false" ]; then
-  STORED_RAW=$(np service list --id "$SERVICE_ID" --include-secret-attributes --format json 2>/dev/null) ||
-    die "could not read the stored attributes of service $SERVICE_ID"
+  # With an API key (the agent) the list needs an NRN, or it is rejected with 403.
+  SERVICE_NRN=$(np service read --id "$SERVICE_ID" --format json | jq -r '.entity_nrn // empty') ||
+    die "could not read service $SERVICE_ID"
+  [ -n "$SERVICE_NRN" ] || die "service $SERVICE_ID has no entity_nrn"
+  STORED_RAW=$(np service list --id "$SERVICE_ID" --nrn "$SERVICE_NRN" --include-secret-attributes --format json) ||
+    die "could not read the stored attributes of service $SERVICE_ID: $(echo "$STORED_RAW" | jq -r '.error // empty' 2>/dev/null)"
   STORED=$(echo "$STORED_RAW" | jq -c '((.results? // .)[0].attributes) // {}' 2>/dev/null) ||
     die "could not parse the stored attributes of service $SERVICE_ID"
   # The action's attributes win (on update they carry the new size); the owned ones were
