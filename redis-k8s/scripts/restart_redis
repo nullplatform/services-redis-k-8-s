@@ -1,0 +1,14 @@
+#!/bin/bash
+# Rollout restart of the instance. Without persistence, the cache starts empty.
+set -euo pipefail
+
+if [ -z "${K8S_NAME:-}" ]; then
+  echo "ERROR: the service has no resource_name; was it created?" >&2
+  exit 1
+fi
+
+kubectl rollout restart "deployment/$K8S_NAME" -n "$K8S_NAMESPACE"
+kubectl rollout status "deployment/$K8S_NAME" -n "$K8S_NAMESPACE" --timeout=120s
+
+np service action update --results "$(jq -n --arg status "restarted $K8S_NAME" '{status: $status}')" >/dev/null
+echo "Restarted $K8S_NAME"

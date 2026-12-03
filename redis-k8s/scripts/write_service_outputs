@@ -1,0 +1,32 @@
+#!/bin/bash
+# Stores the instance's runtime attributes on the service; the password only when it has one.
+set -euo pipefail
+
+ATTRIBUTES=$(jq -n \
+  --arg size "$SIZE" \
+  --argjson require_auth "${REQUIRE_AUTH:-false}" \
+  --arg redis_image "$REDIS_IMAGE" \
+  --arg cpu_limit "$CPU_LIMIT" \
+  --arg memory_limit "$MEMORY_LIMIT" \
+  --arg maxmemory "$MAXMEMORY" \
+  --arg redis_host "$REDIS_HOST" \
+  --argjson redis_port "$REDIS_PORT" \
+  --arg redis_auth "${REDIS_AUTH:-}" \
+  --arg resource_name "$K8S_NAME" \
+  --arg resource_namespace "$K8S_NAMESPACE" \
+  '{
+    size: $size,
+    require_auth: $require_auth,
+    redis_image: $redis_image,
+    cpu_limit: $cpu_limit,
+    memory_limit: $memory_limit,
+    maxmemory: $maxmemory,
+    redis_host: $redis_host,
+    redis_port: $redis_port,
+    resource_name: $resource_name,
+    resource_namespace: $resource_namespace
+  }
+  | if $require_auth then . + {redis_auth: $redis_auth} else . end')
+
+np service patch --id "$SERVICE_ID" --body "$(jq -n --argjson attrs "$ATTRIBUTES" '{attributes: $attrs}')" >/dev/null
+echo "Service attributes stored: $K8S_NAME ($REDIS_HOST)"

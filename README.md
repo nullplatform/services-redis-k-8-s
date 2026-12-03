@@ -1,38 +1,103 @@
-# my-service
+# services-redis-k8s
 
-Template for new nullplatform `services-*` repositories: the CI every service repo needs and the minimal structure the agent runs. Everything specific to your service is yours to add.
+Nullplatform **dependency service** that runs a **Redis cache inside the Kubernetes cluster** of the agent:
+one Deployment and one ClusterIP Service per service instance, no cloud resource involved. Linked
+applications receive `<SLUG>_REDIS_HOST`, `<SLUG>_REDIS_PORT` and, when the instance requires a password, the
+secret `<SLUG>_REDIS_AUTH`, where `<SLUG>` is the service's slug in upper case.
 
-## Start here
+## What it does
 
-1. Replace `my-service` everywhere with your service slug (directory, `Dockerfile`, `mise.toml`, specs, `.github/workflows/*`):
-   ```bash
-   git mv my-service <slug>
-   grep -rl my-service . --exclude-dir=.git | xargs perl -pi -e 's/my-service/<slug>/g'
-   ```
-   Then set the display name (`"name": "My Service"`) in `<slug>/specs/service-spec.json.tpl`, and its `selectors`
-   (`category`, `sub_category`, `provider`) there and in `<slug>/specs/links/*.json.tpl` — the template's `Other` / `Other` / `AWS`
-   is what the nullplatform catalog and the docs [Sample services](https://docs.nullplatform.com/docs/services/sample-services) page show.
-   Keep the repository named `services-<slug>`: the docs catalog finds sample repositories by that prefix once they
-   have a release. A one-line GitHub description is welcome (`gh repo edit nullplatform/<repo> --description "..."`).
-   The release refuses to run while any template placeholder is left.
-2. Add the **Public ECR** service to the application in nullplatform. It creates the ECR Public repository and the publisher role; then set the secret and variable in [Publishing](#publishing).
-3. Write your steps in `<slug>/scripts/` and wire them in `<slug>/workflows/*.yaml`; define attributes in `<slug>/specs/`.
-4. Merge to `main` with a `feat:` or `fix:` commit: release-please opens the release PR, and merging it publishes the image.
+| Capability | Notes |
+| :---- | :---- |
+| Engine | Redis (official image, pinned in [`values.yaml`](./redis-k8s/values.yaml)), one replica per instance |
+| Persistence | None: a cache. No RDB snapshots, no AOF; a restart or a size change starts with an empty cache |
+| Size | `XS` to `XL`: CPU and memory limits plus Redis `maxmemory` at ~85% of the memory limit, so Redis evicts (`allkeys-lru`) before the container is OOM-killed. Editable after creation |
+| Password | **Require password** (default on): a random 32-character password in a Kubernetes Secret, passed to `redis-server` from the Secret and stored as a secret service attribute. Fixed after creation |
+| Placement | Namespace `redis` by default (created if missing), configurable per organization. Resources are named `redis-<instance slug>-<service id prefix>` and labelled `nullplatform.com/service-id` |
+| Hardening | Non-root (uid 999), read-only root filesystem, all capabilities dropped, no service account token |
+| Day-2 actions | **Purge Cache** (`FLUSHALL`) and **Restart Instance** (rollout restart) |
+| Delete | Refused while applications are still linked; removes the Deployment, Service and Secret, keeps the namespace |
+
+## Links
+
+**Connect** (`unique`: one per application) hands the connection to the application through the link's
+exported attributes, so nullplatform injects them as environment variables and removes them on unlink.
+nullplatform names each variable `<service slug>_<attribute>` in upper case, so a service `orders-cache`
+delivers `ORDERS_CACHE_REDIS_HOST`, and two Redis services linked to one application never collide:
+
+| Variable | Value |
+| :---- | :---- |
+| `<SLUG>_REDIS_HOST` | `<resource name>.<namespace>.svc.cluster.local` |
+| `<SLUG>_REDIS_PORT` | `6379` |
+| `<SLUG>_REDIS_AUTH` | The password, as a secret variable. Only when the instance requires one |
+
+The application must run in the **same cluster** as the instance: the host is a cluster-internal DNS name.
 
 ## Layout
 
 ```
-my-service/
+redis-k8s/
   entrypoint/   entrypoint (agent calls it), service and link (route an action to its workflow)
-  workflows/    one YAML per action: create, update, delete, link, link-update, unlink
-  scripts/      the steps the workflows run (example is a placeholder)
-  specs/        service-spec.json.tpl and links/connect.json.tpl
-  values.yaml   static configuration for the workflows
-Dockerfile      worker image on the shared worker-bridge base
+  workflows/    one YAML per action: create, update, delete, read, link, link-update, unlink,
+                purge-cache, restart-instance
+  scripts/      the steps the workflows run (context, render + apply, outputs, day-2)
+  manifests/    Deployment + Service and Secret templates
+  specs/        service-spec.json.tpl, links/connect.json.tpl and actions/*.json.tpl
+  publish/      publishes the service as the package np-redis-k8s (release workflow only)
+  values.yaml   static configuration: namespace, image, sizes
+Dockerfile      worker image: worker-bridge + kubectl + yq + this service
 mise.toml       run it on your machine as a package (`np package run`)
 ```
 
 A custom action slug `foo` runs `workflows/foo.yaml`.
+
+## Configuration
+
+[`values.yaml`](./redis-k8s/values.yaml) holds the defaults. Two of them can be overridden from the worker's
+environment, so an organization adapts the service without forking it:
+
+| Variable | Default | Purpose |
+| :---- | :---- | :---- |
+| `REDIS_K8S_NAMESPACE` | `redis` | Namespace for new instances. Existing instances keep theirs (stored as `resource_namespace`) |
+| `REDIS_K8S_IMAGE` | `redis:8.10.0-alpine3.23` | Redis image for new instances and the next update of existing ones. Mirror it to a private registry here if the cluster cannot pull from Docker Hub |
+
+To change the sizes, fork the repository and edit `tiers` in `values.yaml` and the table in the service spec.
+
+## Install in your organization
+
+The service is published as the package `np-redis-k8s` (specification "Redis K8s"), visible to every
+organization. How installing a package works, how to upgrade and when to fork instead are in the
+[package installation guide](https://docs.nullplatform.com/docs/packages/install).
+
+```hcl
+module "redis_k8s" {
+  source = "git::https://github.com/nullplatform/tofu-modules.git//nullplatform/service_package_installation?ref=v9.16.0"
+
+  nrn                  = var.nrn
+  package_slug         = "np-redis-k8s"
+  package_version      = "X.Y.Z" # a release of this repository, without the v
+  agent_tags_selectors = { cluster = "runtime" } # must match the agent's TAGS
+}
+```
+
+Prerequisites:
+
+- An agent **in the cluster where the applications run**, whose `TAGS` match the channel's
+  `tags_selectors`, with `public.ecr.aws/nullplatform/*` in `worker.allowedRegistries` and `np-redis-k8s` in
+  its `worker_orchestrated_packages`.
+- The worker runs with the agent's Kubernetes identity, which needs: `get`/`create` on `namespaces`
+  (only the first time, when the namespace does not exist), and in the Redis namespace `get`, `create`,
+  `patch`, `delete` on `deployments`, `services` and `secrets`, `get`/`list`/`watch` on `pods` and
+  `replicasets` (rollout status), and `create` on `pods/exec` (Purge Cache). Pre-create the namespace to
+  drop the cluster-wide permission.
+
+## Local testing
+
+Every step talks to the cluster with the worker's in-cluster identity, and `np package run` (below) does
+not forward `KUBECONFIG`, so a local run cannot reach a cluster. Test a change with its **beta image**
+instead: each push to a pull request publishes `beta/agent-plugins/services/redis-k8s:test-<branch>-<sha>`
+(see [Image tags](#image-tags)); run it on an agent of a test cluster, behind a channel no production
+workload selects.
 
 ## Run locally as a package
 
@@ -43,7 +108,7 @@ no publish. The two tasks in `mise.toml` are the whole contract with the CLI:
 
 | Command | Runs | Does |
 |---|---|---|
-| `np package build --image` | `mise run build:image` | Builds `my-service-worker:dev` |
+| `np package build --image` | `mise run build:image` | Builds `redis-k8s-worker:dev` |
 | `np package run` | `mise run run` | Builds the image, then starts the local agent |
 
 Prerequisites: **Docker** with host networking (Linux as is; on Docker Desktop
@@ -62,7 +127,7 @@ eval "$(aws configure export-credentials --format env)"   # cloud credentials as
 np package run --log-level DEBUG                          # Ctrl+C to stop
 ```
 
-The agent is tagged `package:my-service` and `local:<your user>`. It receives an
+The agent is tagged `package:redis-k8s` and `local:<your user>`. It receives an
 action only when the service's notification channel selects those tags, so
 point a channel at `local:<your user>` to route work to your machine.
 
@@ -80,7 +145,7 @@ pass `--no-forward-env` to forward nothing.
 |---|---|---|
 | `NP_API_KEY` | required | The key the agent registers with (`--api-key` also sets it) |
 | `NP_LOG_LEVEL` | `INFO` | Agent log level (`--log-level` also sets it) |
-| `NP_PACKAGE_SLUG` | `my-service` | The slug in the `package:<slug>` tag, when published under another slug |
+| `NP_PACKAGE_SLUG` | `redis-k8s` | The slug in the `package:<slug>` tag, when published under another slug |
 | `NP_LOCAL_USER` | `$USER` | The value of the `local:<user>` tag |
 | `NP_AGENT_IMAGE` | `controlplane-agent:latest` | The agent image; needs worker rules (0.11.1+) |
 

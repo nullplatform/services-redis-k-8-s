@@ -1,0 +1,6 @@
+#!/bin/bash
+# The REDIS_* variables live on the link's exported attributes: nullplatform removes
+# them with the link, so there is nothing to clean up in the cluster.
+set -euo pipefail
+
+echo "Unlink: nothing to clean up (connection variables go away with the link)"

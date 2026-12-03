@@ -1,0 +1,28 @@
+#!/bin/bash
+# Kubernetes name, host and (optional) password of the instance. Reuses both on update.
+set -euo pipefail
+
+if [ -z "${K8S_NAME:-}" ]; then
+  # DNS-1035 label: redis-<instance slug, up to 40 chars>-<first 8 alphanumerics of the service id>.
+  # The full service id goes on the nullplatform.com/service-id label.
+  slug_part=$(printf '%s' "${SERVICE_SLUG:-}" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9-]/-/g; s/--*/-/g; s/^-//' | cut -c1-40 | sed 's/-$//')
+  id_part=$(printf '%s' "$SERVICE_ID" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9' | cut -c1-8)
+  K8S_NAME="redis${slug_part:+-$slug_part}-${id_part}"
+fi
+
+REDIS_HOST="${K8S_NAME}.${K8S_NAMESPACE}.svc.cluster.local"
+
+if [ "${REQUIRE_AUTH:-false}" = "true" ]; then
+  if [ -z "${REDIS_AUTH:-}" ]; then
+    REDIS_AUTH=$(set +o pipefail; LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 32)
+  fi
+  if [ "${#REDIS_AUTH}" -lt 16 ]; then
+    echo "ERROR: could not generate the Redis password" >&2
+    exit 1
+  fi
+else
+  REDIS_AUTH=""
+fi
+
+export K8S_NAME REDIS_HOST REDIS_AUTH
+echo "name=$K8S_NAME namespace=$K8S_NAMESPACE host=$REDIS_HOST require_auth=${REQUIRE_AUTH:-false}"

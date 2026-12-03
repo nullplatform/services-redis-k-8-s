@@ -1,0 +1,41 @@
+# Redis K8s — static configuration (not shown in the nullplatform UI).
+# Scripts read this file at $SERVICE_PATH/values.yaml.
+#
+# Every key can be overridden from the worker's environment, so an organization
+# adapts the service without forking it:
+#   REDIS_K8S_NAMESPACE  -> namespace
+#   REDIS_K8S_IMAGE      -> redis_image
+
+# Namespace where the Redis instances run. Created on the first create if missing.
+namespace: "redis"
+
+redis_image: "redis:8.10.0-alpine3.23"
+redis_port: 6379
+maxmemory_policy: "allkeys-lru"
+
+# Requests are the same for every size; limits and maxmemory come from the size.
+# maxmemory stays at ~85% of the memory limit so Redis evicts before the OOM killer acts.
+cpu_request: "50m"
+memory_request: "64Mi"
+
+tiers:
+  XS:
+    cpu_limit: "100m"
+    memory_limit: "128Mi"
+    maxmemory: "108mb"
+  S:
+    cpu_limit: "200m"
+    memory_limit: "256Mi"
+    maxmemory: "217mb"
+  M:
+    cpu_limit: "500m"
+    memory_limit: "512Mi"
+    maxmemory: "435mb"
+  L:
+    cpu_limit: "1000m"
+    memory_limit: "1024Mi"
+    maxmemory: "870mb"
+  XL:
+    cpu_limit: "2000m"
+    memory_limit: "2048Mi"
+    maxmemory: "1740mb"

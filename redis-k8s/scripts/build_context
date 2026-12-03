@@ -1,0 +1,111 @@
+#!/bin/bash
+# Shared context for every action: service attributes, size, static config and Kubernetes names.
+set -euo pipefail
+
+VALUES_FILE="$SERVICE_PATH/values.yaml"
+
+die() {
+  echo "ERROR: $*" >&2
+  exit 1
+}
+
+normalize_bool() {
+  case "$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]')" in
+    true|1|yes|on) printf 'true' ;;
+    *) printf 'false' ;;
+  esac
+}
+
+SERVICE_ID=$(echo "$CONTEXT" | jq -r '.service.id // empty')
+SERVICE_SLUG=$(echo "$CONTEXT" | jq -r '.service.slug // empty')
+ACTION_ID=$(echo "$CONTEXT" | jq -r '.id // empty')
+ACTION_TYPE=$(echo "$CONTEXT" | jq -r '.type // empty')
+LINK_ID=$(echo "$CONTEXT" | jq -r '.link.id // empty')
+# The attributes this service writes itself never come from the action, not even on create
+# (a caller must not name an existing Deployment, its namespace or the password): they are
+# generated on create and read back from the stored service afterwards.
+OWNED='["resource_name","resource_namespace","redis_host","redis_auth","require_auth"]'
+ATTRS=$(echo "$CONTEXT" | jq -c --argjson owned "$OWNED" '
+  .service.attributes // {} | with_entries(select(.key as $k | $owned | index($k) | not))')
+
+[ -n "$SERVICE_ID" ] || die "service id missing from the action context"
+
+# Secret attributes (redis_auth) do not travel in the notification: read them from the API.
+# Skipped on the service create, when the service has no attributes yet.
+IS_SERVICE_CREATE=false
+if [ "$ACTION_TYPE" = "create" ] && [ -z "$LINK_ID" ]; then
+  IS_SERVICE_CREATE=true
+fi
+if [ "$IS_SERVICE_CREATE" = "false" ]; then
+  # With an API key (the agent) the list needs an NRN, or it is rejected with 403.
+  SERVICE_NRN=$(np service read --id "$SERVICE_ID" --format json | jq -r '.entity_nrn // empty') ||
+    die "could not read service $SERVICE_ID"
+  [ -n "$SERVICE_NRN" ] || die "service $SERVICE_ID has no entity_nrn"
+  STORED_RAW=$(np service list --id "$SERVICE_ID" --nrn "$SERVICE_NRN" --include-secret-attributes --format json) ||
+    die "could not read the stored attributes of service $SERVICE_ID: $(echo "$STORED_RAW" | jq -r '.error // empty' 2>/dev/null)"
+  STORED=$(echo "$STORED_RAW" | jq -c '((.results? // .)[0].attributes) // {}' 2>/dev/null) ||
+    die "could not parse the stored attributes of service $SERVICE_ID"
+  # The action's attributes win (on update they carry the new size); the owned ones were
+  # already dropped from them, so those come only from the stored service.
+  ATTRS=$(jq -cn --argjson stored "$STORED" --argjson action "$ATTRS" '$stored + $action')
+fi
+
+# require_auth is set on create and fixed afterwards.
+if [ "$IS_SERVICE_CREATE" = "true" ]; then
+  # Not `//`: jq treats false as missing, so `false // true` would turn an explicit "no" into true.
+  REQUIRE_AUTH=$(normalize_bool "$(echo "$CONTEXT" | jq -r '
+    [.parameters.require_auth, .parameters.attributes.require_auth] | map(select(. != null))
+    | if length > 0 then .[0] else true end')")
+else
+  REQUIRE_AUTH=$(normalize_bool "$(echo "$ATTRS" | jq -r '.require_auth // false')")
+fi
+REDIS_AUTH=$(echo "$ATTRS" | jq -r '.redis_auth // empty')
+# It is rendered into the Secret manifest: only the alphanumeric form prepare_service generates.
+[ -z "$REDIS_AUTH" ] || [[ "$REDIS_AUTH" =~ ^[A-Za-z0-9]{16,128}$ ]] || die "the stored password has an unexpected format"
+
+# Static configuration: values.yaml, overridable from the worker environment.
+K8S_NAMESPACE="${REDIS_K8S_NAMESPACE:-$(yq -r '.namespace // "redis"' "$VALUES_FILE")}"
+REDIS_IMAGE="${REDIS_K8S_IMAGE:-$(yq -r '.redis_image' "$VALUES_FILE")}"
+REDIS_PORT=$(yq -r '.redis_port // 6379' "$VALUES_FILE")
+MAXMEMORY_POLICY=$(yq -r '.maxmemory_policy // "allkeys-lru"' "$VALUES_FILE")
+CPU_REQUEST=$(yq -r '.cpu_request // "50m"' "$VALUES_FILE")
+MEMORY_REQUEST=$(yq -r '.memory_request // "64Mi"' "$VALUES_FILE")
+
+SIZE=$(echo "$CONTEXT" | jq -r '.parameters.size // .parameters.attributes.size // empty')
+[ -n "$SIZE" ] || SIZE=$(echo "$ATTRS" | jq -r '.size // "S"')
+SIZE=$(printf '%s' "$SIZE" | tr '[:lower:]' '[:upper:]')
+yq -e ".tiers.${SIZE}" "$VALUES_FILE" >/dev/null 2>&1 || die "unknown size '$SIZE' (expected one of: $(yq -r '.tiers | keys | join(", ")' "$VALUES_FILE"))"
+CPU_LIMIT=$(yq -r ".tiers.${SIZE}.cpu_limit" "$VALUES_FILE")
+MEMORY_LIMIT=$(yq -r ".tiers.${SIZE}.memory_limit" "$VALUES_FILE")
+MAXMEMORY=$(yq -r ".tiers.${SIZE}.maxmemory" "$VALUES_FILE")
+
+# Resources: limits at or above requests, and maxmemory below the memory limit (Mi ~ MB),
+# so Redis evicts keys before the kernel kills the container.
+[[ "$CPU_REQUEST" =~ ^([0-9]+)m$ ]] || die "cpu_request must be in millicores (e.g. 50m), got '$CPU_REQUEST'"; req_cpu=${BASH_REMATCH[1]}
+[[ "$CPU_LIMIT" =~ ^([0-9]+)m$ ]] || die "cpu_limit must be in millicores (e.g. 200m), got '$CPU_LIMIT'"; lim_cpu=${BASH_REMATCH[1]}
+[[ "$MEMORY_REQUEST" =~ ^([0-9]+)Mi$ ]] || die "memory_request must be in Mi (e.g. 64Mi), got '$MEMORY_REQUEST'"; req_mem=${BASH_REMATCH[1]}
+[[ "$MEMORY_LIMIT" =~ ^([0-9]+)Mi$ ]] || die "memory_limit must be in Mi (e.g. 256Mi), got '$MEMORY_LIMIT'"; lim_mem=${BASH_REMATCH[1]}
+[[ "$(printf '%s' "$MAXMEMORY" | tr '[:upper:]' '[:lower:]')" =~ ^([0-9]+)mb$ ]] || die "maxmemory must be in mb (e.g. 217mb), got '$MAXMEMORY'"; max_mb=${BASH_REMATCH[1]}
+[ "$lim_cpu" -ge "$req_cpu" ] || die "cpu_limit ($CPU_LIMIT) is lower than cpu_request ($CPU_REQUEST)"
+[ "$lim_mem" -ge "$req_mem" ] || die "memory_limit ($MEMORY_LIMIT) is lower than memory_request ($MEMORY_REQUEST)"
+[ "$max_mb" -ge 1 ] && [ "$max_mb" -lt "$lim_mem" ] || die "maxmemory ($MAXMEMORY) must be positive and lower than memory_limit ($MEMORY_LIMIT)"
+
+# Names already set on the service win over the configuration: an instance stays where it was created.
+K8S_NAME=$(echo "$ATTRS" | jq -r '.resource_name // empty')
+K8S_NAMESPACE=$(echo "$ATTRS" | jq -r --arg ns "$K8S_NAMESPACE" '.resource_namespace // $ns')
+REDIS_HOST=$(echo "$ATTRS" | jq -r '.redis_host // empty')
+
+# Both end up in kubectl arguments and manifests: only accept Kubernetes DNS-1123 labels.
+DNS1123='^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$'
+[[ "$K8S_NAMESPACE" =~ $DNS1123 ]] || die "invalid Kubernetes namespace '$K8S_NAMESPACE'"
+[ -z "$K8S_NAME" ] || [[ "$K8S_NAME" =~ $DNS1123 ]] || die "invalid Kubernetes resource name '$K8S_NAME'"
+
+OUTPUT_DIR="${TMPDIR:-/tmp}/redis-k8s/${SERVICE_ID}/${ACTION_ID:-local}"
+mkdir -p "$OUTPUT_DIR"
+
+export SERVICE_ID SERVICE_SLUG ACTION_ID LINK_ID ATTRS OUTPUT_DIR
+export REQUIRE_AUTH REDIS_AUTH SIZE
+export K8S_NAMESPACE K8S_NAME REDIS_HOST REDIS_IMAGE REDIS_PORT MAXMEMORY_POLICY
+export CPU_REQUEST CPU_LIMIT MEMORY_REQUEST MEMORY_LIMIT MAXMEMORY
+
+echo "service=$SERVICE_ID size=$SIZE require_auth=$REQUIRE_AUTH limits=${CPU_LIMIT}/${MEMORY_LIMIT} maxmemory=$MAXMEMORY namespace=$K8S_NAMESPACE"

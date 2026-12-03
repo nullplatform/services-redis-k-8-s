@@ -1,0 +1,6 @@
+#!/bin/bash
+# Reports the instance's size and endpoint as the read action's results.
+set -euo pipefail
+
+RESULTS=$(echo "$CONTEXT" | jq -c '.service.attributes // {} | {size, redis_host, redis_port}')
+np service action update --results "$RESULTS" >/dev/null
