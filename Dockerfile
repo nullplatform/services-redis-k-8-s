@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 # Worker image: the bridge runs the entrypoint on every action.
-FROM public.ecr.aws/nullplatform/scopes/worker-bridge:2.0.7
+FROM public.ecr.aws/nullplatform/scopes/worker-bridge:2.0.9
 
 # kubectl (every step talks to the cluster) and yq (scripts read values.yaml).
 # bash, jq, np, base64 and curl ship in the base.
