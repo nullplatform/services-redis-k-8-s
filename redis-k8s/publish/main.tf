@@ -40,7 +40,7 @@ module "publish" {
   service_path     = "redis-k8s"
   image_repository = "nullplatform/agent-plugins/services/redis-k8s"
   local_specs_path = abspath("${path.module}/..")
-  # The link and the two custom actions of specs/; default actions need no entry.
+  # The link and the three custom service actions of specs/; default actions need no entry.
   available_links   = ["connect"]
-  available_actions = ["purge-cache", "restart-instance"]
+  available_actions = ["purge-cache", "restart-instance", "enable-cache-browser"]
 }

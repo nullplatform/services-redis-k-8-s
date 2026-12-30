@@ -1,0 +1,10 @@
+#!/bin/bash
+# In place of the np CLI, for the service's scripts: keeps each call's arguments, one per line, and what the file
+# of a `--body` has in it.
+printf '%s\n' "$@" >>"$KUBECTL_LOG/np"
+for argument in "$@"; do
+  case "$argument" in
+    *.json) cat "$argument" >>"$KUBECTL_LOG/bodies"; ls -ld "$(dirname "$argument")" | cut -c1-10 >>"$KUBECTL_LOG/modes" ;;
+  esac
+done
+[ -z "${NP_FAILS:-}" ]

@@ -1,12 +1,15 @@
 #!/bin/bash
 # FLUSHALL on the instance. The password is read inside the container, from its own env.
 set -euo pipefail
+# shellcheck source=lib
+source "$SERVICE_PATH/scripts/lib"
 
 if [ -z "${K8S_NAME:-}" ]; then
   echo "ERROR: the service has no resource_name; was it created?" >&2
   exit 1
 fi
 
+assert_own_instance
 POD=$(kubectl get pod -n "$K8S_NAMESPACE" -l "app.kubernetes.io/instance=${K8S_NAME}" \
   --field-selector=status.phase=Running -o jsonpath='{.items[0].metadata.name}')
 if [ -z "$POD" ]; then

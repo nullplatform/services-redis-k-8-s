@@ -1,8 +1,11 @@
 #!/bin/bash
 # Removes the instance's Deployment, Service and Secret. Idempotent; the namespace stays.
 set -euo pipefail
+# shellcheck source=lib
+source "$SERVICE_PATH/scripts/lib"
 
 if [ -n "${K8S_NAME:-}" ]; then
+  assert_own_instance
   kubectl delete service,deployment,secret "$K8S_NAME" -n "$K8S_NAMESPACE" --ignore-not-found=true
 else
   # The create failed before the name was stored: clean up by label.

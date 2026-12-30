@@ -1,8 +1,12 @@
 #!/bin/bash
-# Stores the instance's runtime attributes on the service; the password only when it has one.
+# Stores the instance's runtime attributes on the service; each password only when it has it. The Cache
+# browser's two stay here: no link attribute carries them, so no application receives them.
 set -euo pipefail
+# shellcheck source=lib
+source "$SERVICE_PATH/scripts/lib"
 
-ATTRIBUTES=$(jq -n \
+# The passwords from the environment: an argument can be read by whoever sees the processes.
+APP="${REDIS_AUTH:-}" READ="${EXPLORER_AUTH:-}" DELETE="${EXPLORER_DELETE_AUTH:-}" jq -n \
   --arg size "$SIZE" \
   --argjson require_auth "${REQUIRE_AUTH:-false}" \
   --arg redis_image "$REDIS_IMAGE" \
@@ -11,7 +15,6 @@ ATTRIBUTES=$(jq -n \
   --arg maxmemory "$MAXMEMORY" \
   --arg redis_host "$REDIS_HOST" \
   --argjson redis_port "$REDIS_PORT" \
-  --arg redis_auth "${REDIS_AUTH:-}" \
   --arg resource_name "$K8S_NAME" \
   --arg resource_namespace "$K8S_NAMESPACE" \
   '{
@@ -26,7 +29,6 @@ ATTRIBUTES=$(jq -n \
     resource_name: $resource_name,
     resource_namespace: $resource_namespace
   }
-  | if $require_auth then . + {redis_auth: $redis_auth} else . end')
-
-np service patch --id "$SERVICE_ID" --body "$(jq -n --argjson attrs "$ATTRIBUTES" '{attributes: $attrs}')" >/dev/null
+  | if $require_auth then . + {redis_auth: $ENV.APP} else . end
+  | if $ENV.READ != "" then . + {explorer_auth: $ENV.READ, explorer_delete_auth: $ENV.DELETE} else . end' | store_attributes
 echo "Service attributes stored: $K8S_NAME ($REDIS_HOST)"

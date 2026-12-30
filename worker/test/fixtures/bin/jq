@@ -1,0 +1,4 @@
+#!/bin/bash
+# The real jq; its arguments are kept with those of kubectl and np, for what no process may be given.
+printf '%s\n' "$@" >>"$KUBECTL_LOG/jq"
+PATH="${PATH#*:}" exec jq "$@"

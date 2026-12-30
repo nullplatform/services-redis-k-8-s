@@ -18,6 +18,12 @@ steps:
         type: environment
       - name: REDIS_AUTH
         type: environment
+      - name: EXPLORER_USERS
+        type: environment
+      - name: EXPLORER_AUTH
+        type: environment
+      - name: EXPLORER_DELETE_AUTH
+        type: environment
       - name: SIZE
         type: environment
       - name: K8S_NAMESPACE
@@ -52,6 +58,10 @@ steps:
       - name: REDIS_HOST
         type: environment
       - name: REDIS_AUTH
+        type: environment
+      - name: EXPLORER_AUTH
+        type: environment
+      - name: EXPLORER_DELETE_AUTH
         type: environment
 
   - name: apply redis

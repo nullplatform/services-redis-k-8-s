@@ -42,7 +42,7 @@ spec:
 ${REDIS_AUTH_ENV}          command: ["sh", "-c"]
           args:
             - >-
-              exec redis-server${REDIS_AUTH_ARGS}
+              exec redis-server${REDIS_AUTH_ARGS}${REDIS_USER_ARGS}
               --maxmemory "${MAXMEMORY}"
               --maxmemory-policy "${MAXMEMORY_POLICY}"
               --save ""

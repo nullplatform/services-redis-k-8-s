@@ -1,6 +1,8 @@
 #!/bin/bash
-# Renders and applies the instance: Secret (when it requires a password), Deployment and ClusterIP Service.
+# Renders and applies the instance: Secret (when it has any password), Deployment and ClusterIP Service.
 set -euo pipefail
+# shellcheck source=lib
+source "$SERVICE_PATH/scripts/lib"
 
 for req in K8S_NAME K8S_NAMESPACE SERVICE_ID REDIS_IMAGE REDIS_PORT OUTPUT_DIR; do
   if [ -z "${!req:-}" ]; then
@@ -15,48 +17,43 @@ if [ "$REQUIRE_AUTH" = "true" ] && [ -z "${REDIS_AUTH:-}" ]; then
   exit 1
 fi
 
-# The password reaches redis-server from the Secret, never from the manifest or the command line.
+if [ -n "${EXPLORER_AUTH:-}" ] && [ -z "${EXPLORER_DELETE_AUTH:-}" ]; then
+  echo "ERROR: EXPLORER_DELETE_AUTH is required with EXPLORER_AUTH" >&2
+  exit 1
+fi
+
+# The container reads each value from the Secret, never from its manifest. redis-server takes them as arguments:
+# the application's password as it is, and of the Cache browser's two only the SHA-256.
+# secret_env VARIABLE KEY: the container's VARIABLE, from KEY of the instance's Secret.
+secret_env() {
+  printf '%s\n' \
+    "            - name: $1" \
+    "              valueFrom:" \
+    "                secretKeyRef:" \
+    "                  name: ${K8S_NAME}" \
+    "                  key: $2"
+}
 REDIS_AUTH_ARGS=""
-REDIS_AUTH_ENV=""
+REDIS_ENV_VARS=""
 if [ "$REQUIRE_AUTH" = "true" ]; then
   # Literal text for the manifest: the container's shell expands $REDIS_PASSWORD, not this one.
   # shellcheck disable=SC2016,SC2089
   REDIS_AUTH_ARGS=' --requirepass "$REDIS_PASSWORD"'
-  REDIS_AUTH_ENV=$(printf '%s\n' \
-    "          env:" \
-    "            - name: REDIS_PASSWORD" \
-    "              valueFrom:" \
-    "                secretKeyRef:" \
-    "                  name: ${K8S_NAME}" \
-    "                  key: redis-password")
-  REDIS_AUTH_ENV+=$'\n'
+  REDIS_ENV_VARS+="$(secret_env REDIS_PASSWORD redis-password)"$'\n'
 fi
 
-export K8S_NAME K8S_NAMESPACE SERVICE_ID REDIS_AUTH REDIS_IMAGE REDIS_PORT MAXMEMORY MAXMEMORY_POLICY
-# shellcheck disable=SC2090  # exported for awk's ENVIRON, never word-split by this shell
-export CPU_REQUEST CPU_LIMIT MEMORY_REQUEST MEMORY_LIMIT REDIS_AUTH_ARGS REDIS_AUTH_ENV
+REDIS_USER_ARGS=""
+if [ -n "${EXPLORER_AUTH:-}" ]; then
+  REDIS_USER_ARGS="$EXPLORER_USER_ARGS"
+  REDIS_ENV_VARS+="$(secret_env EXPLORER_PASSWORD_SHA256 explorer-password-sha256)"$'\n'
+  REDIS_ENV_VARS+="$(secret_env EXPLORER_DELETE_PASSWORD_SHA256 explorer-delete-password-sha256)"$'\n'
+fi
+REDIS_AUTH_ENV=""
+[ -z "$REDIS_ENV_VARS" ] || REDIS_AUTH_ENV="          env:"$'\n'"$REDIS_ENV_VARS"
 
-# Replaces only the ${VAR} names listed here; anything else is left as is and caught below.
-# shellcheck disable=SC2016  # a literal "${" is what we look for
-PLACEHOLDER='\${'
-render() {
-  awk '
-  BEGIN {
-    n = split("K8S_NAME K8S_NAMESPACE SERVICE_ID REDIS_AUTH REDIS_IMAGE REDIS_PORT MAXMEMORY MAXMEMORY_POLICY CPU_REQUEST CPU_LIMIT MEMORY_REQUEST MEMORY_LIMIT REDIS_AUTH_ARGS REDIS_AUTH_ENV", vars, " ")
-  }
-  {
-    for (i = 1; i <= n; i++) {
-      gsub("\\$\\{" vars[i] "\\}", ENVIRON[vars[i]])
-    }
-    print
-  }' "$1" > "$2"
-  # "$REDIS_PASSWORD" (no braces) is left for the container shell on purpose.
-  if grep -q "$PLACEHOLDER" "$2"; then
-    echo "ERROR: unreplaced placeholders in $(basename "$1"):" >&2
-    grep -n "$PLACEHOLDER" "$2" >&2
-    exit 1
-  fi
-}
+export K8S_NAME K8S_NAMESPACE SERVICE_ID REDIS_IMAGE REDIS_PORT MAXMEMORY MAXMEMORY_POLICY
+# shellcheck disable=SC2090  # exported for awk's ENVIRON, never word-split by this shell
+export CPU_REQUEST CPU_LIMIT MEMORY_REQUEST MEMORY_LIMIT REDIS_AUTH_ARGS REDIS_AUTH_ENV REDIS_USER_ARGS
 
 mkdir -p "$OUTPUT_DIR/manifests"
 RENDERED="$OUTPUT_DIR/manifests/redis.yaml"
@@ -67,17 +64,13 @@ if ! kubectl get namespace "$K8S_NAMESPACE" >/dev/null 2>&1; then
   kubectl create namespace "$K8S_NAMESPACE"
 fi
 
-if [ "$REQUIRE_AUTH" = "true" ]; then
-  SECRET_RENDERED="$OUTPUT_DIR/manifests/secret.yaml"
-  render "$SERVICE_PATH/manifests/secret.yaml.tpl" "$SECRET_RENDERED"
-  kubectl apply -f "$SECRET_RENDERED"
-  rm -f "$SECRET_RENDERED"
-fi
+apply_secret
 # A size change edits the pod template (resources, maxmemory), so apply rolls the pod by
-# itself; the password never changes after create, so nothing else needs a restart.
+# itself; the application's password never changes after create, and an update leaves the Cache browser's
+# users as the pod has them (prepare_service), so neither restarts it.
 kubectl apply -f "$RENDERED"
 
 echo "Waiting for deployment/$K8S_NAME to be ready..."
 kubectl rollout status "deployment/$K8S_NAME" -n "$K8S_NAMESPACE" --timeout=180s
 
-echo "Redis ready: $K8S_NAME in $K8S_NAMESPACE (image=$REDIS_IMAGE limits=${CPU_LIMIT}/${MEMORY_LIMIT} maxmemory=$MAXMEMORY require_auth=$REQUIRE_AUTH)"
+echo "Redis ready: $K8S_NAME in $K8S_NAMESPACE (image=$REDIS_IMAGE limits=${CPU_LIMIT}/${MEMORY_LIMIT} maxmemory=$MAXMEMORY require_auth=$REQUIRE_AUTH cache_browser_users=$([ -n "${EXPLORER_AUTH:-}" ] && echo true || echo false))"

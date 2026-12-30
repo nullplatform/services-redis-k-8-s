@@ -5,6 +5,7 @@
 # adapts the service without forking it:
 #   REDIS_K8S_NAMESPACE  -> namespace
 #   REDIS_K8S_IMAGE      -> redis_image
+#   REDIS_K8S_EXPLORER_USERS -> explorer_users
 
 # Namespace where the Redis instances run. Created on the first create if missing.
 namespace: "redis"
@@ -12,6 +13,12 @@ namespace: "redis"
 redis_image: "redis:8.10.0-alpine3.23"
 redis_port: 6379
 maxmemory_policy: "allkeys-lru"
+
+# Whether a new instance gets the Cache browser's two Redis users (one that only reads, one that only
+# deletes). An existing instance gets them from its Enable Cache Browser action, never from an update.
+# They need Redis 7.2 or later: a new instance gets them only when the tag of redis_image says so. With false,
+# Enable Cache Browser refuses.
+explorer_users: true
 
 # Requests are the same for every size; limits and maxmemory come from the size.
 # maxmemory stays at ~85% of the memory limit so Redis evicts before the OOM killer acts.

@@ -5,7 +5,7 @@
   "unique": false,
   "assignable_to": "any",
   "use_default_actions": true,
-  "available_actions": ["purge-cache", "restart-instance"],
+  "available_actions": ["purge-cache", "restart-instance", "enable-cache-browser"],
   "available_links": ["connect"],
   "selectors": {
     "category": "Database",
@@ -108,6 +108,20 @@
         "redis_auth": {
           "type": "string",
           "title": "Password",
+          "secret": true,
+          "visibleOn": [],
+          "editableOn": []
+        },
+        "explorer_auth": {
+          "type": "string",
+          "title": "Cache browser password (read)",
+          "secret": true,
+          "visibleOn": [],
+          "editableOn": []
+        },
+        "explorer_delete_auth": {
+          "type": "string",
+          "title": "Cache browser password (delete)",
           "secret": true,
           "visibleOn": [],
           "editableOn": []
