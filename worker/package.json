@@ -1,0 +1,32 @@
+{
+  "name": "@nullplatform/cache-browser-worker",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "src/index.ts",
+  "scripts": {
+    "test": "bun test",
+    "test:binary": "bun run build && CACHE_BROWSER_DEV_WORKER=dist/worker bun test test/process.test.ts",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint . --max-warnings 0",
+    "build": "bun build --compile ./src/index.ts --outfile dist/worker",
+    "describe": "bun src/index.ts --describe",
+    "dev:api": "bun dev/serve.ts"
+  },
+  "dependencies": {
+    "@nullplatform/plugin": "0.4.0",
+    "ioredis": "6.2.0"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.0.0",
+    "@types/bun": "^1.2.0",
+    "ajv": "^8",
+    "eslint": "^9.0.0",
+    "typescript": "^5.6.0",
+    "typescript-eslint": "^8.0.0",
+    "yaml": "^2"
+  },
+  "trustedDependencies": [
+    "@grpc/grpc-js"
+  ]
+}

@@ -1,6 +1,8 @@
 #!/bin/bash
-# Kubernetes name, host and (optional) password of the instance. Reuses both on update.
+# Kubernetes name, host and passwords of the instance. Reuses them on update.
 set -euo pipefail
+# shellcheck source=lib
+source "$SERVICE_PATH/scripts/lib"
 
 if [ -z "${K8S_NAME:-}" ]; then
   # DNS-1035 label: redis-<instance slug, up to 40 chars>-<first 8 alphanumerics of the service id>.
@@ -9,12 +11,13 @@ if [ -z "${K8S_NAME:-}" ]; then
   id_part=$(printf '%s' "$SERVICE_ID" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9' | cut -c1-8)
   K8S_NAME="redis${slug_part:+-$slug_part}-${id_part}"
 fi
+assert_own_instance
 
 REDIS_HOST="${K8S_NAME}.${K8S_NAMESPACE}.svc.cluster.local"
 
 if [ "${REQUIRE_AUTH:-false}" = "true" ]; then
   if [ -z "${REDIS_AUTH:-}" ]; then
-    REDIS_AUTH=$(set +o pipefail; LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 32)
+    REDIS_AUTH=$(new_password)
   fi
   if [ "${#REDIS_AUTH}" -lt 16 ]; then
     echo "ERROR: could not generate the Redis password" >&2
@@ -24,5 +27,47 @@ else
   REDIS_AUTH=""
 fi
 
-export K8S_NAME REDIS_HOST REDIS_AUTH
-echo "name=$K8S_NAME namespace=$K8S_NAMESPACE host=$REDIS_HOST require_auth=${REQUIRE_AUTH:-false}"
+# The Cache browser's two Redis users. A create adds them when this installation wants them and the image can
+# take them; without them the instance works the same, and Enable Cache Browser adds them later. An update
+# keeps what the pod has, whatever the setting, the service's attributes or the Secret say: a change
+# here restarts Redis and empties the cache.
+if [ "${SERVICE_ACTION_TYPE:-}" = "create" ]; then
+  EXPLORER_AUTH=""
+  EXPLORER_DELETE_AUTH=""
+  if [ "${EXPLORER_USERS:-false}" != "true" ]; then
+    :
+  elif image_takes_users "$REDIS_IMAGE"; then
+    EXPLORER_AUTH=$(new_password)
+    EXPLORER_DELETE_AUTH=$(new_password)
+  else
+    echo "Without the Cache browser's users: the tag of $REDIS_IMAGE does not say Redis 7.2 or later"
+  fi
+else
+  EXPLORER_AUTH="${EXPLORER_AUTH:-}"
+  EXPLORER_DELETE_AUTH="${EXPLORER_DELETE_AUTH:-}"
+  DEPLOYMENT=$(live_deployment)
+  RUNNING_IMAGE=""
+  if [ -n "$DEPLOYMENT" ]; then
+    RUNNING_IMAGE=$(deployment_image "$DEPLOYMENT")
+    if deployment_has_users "$DEPLOYMENT"; then
+      # The passwords the pod reads, which the service may have lost or never stored.
+      INSTANCE_SECRET=$(kubectl get secret "$K8S_NAME" -n "$K8S_NAMESPACE" --ignore-not-found=true -o json)
+      EXPLORER_AUTH=$(secret_value "$INSTANCE_SECRET" explorer-password)
+      EXPLORER_DELETE_AUTH=$(secret_value "$INSTANCE_SECRET" explorer-delete-password)
+      if [ -z "$EXPLORER_AUTH" ] || [ -z "$EXPLORER_DELETE_AUTH" ]; then
+        echo "ERROR: $K8S_NAME runs with the Cache browser's users and its Secret does not have their passwords: nothing was changed" >&2
+        exit 1
+      fi
+    else
+      EXPLORER_AUTH=""
+      EXPLORER_DELETE_AUTH=""
+    fi
+  fi
+  if [ -n "$EXPLORER_AUTH" ] && [ "$REDIS_IMAGE" != "$RUNNING_IMAGE" ] && ! image_takes_users "$REDIS_IMAGE"; then
+    echo "ERROR: $K8S_NAME has the Cache browser's users, which need Redis 7.2 or later, and the tag of $REDIS_IMAGE does not say so: nothing was changed" >&2
+    exit 1
+  fi
+fi
+
+export K8S_NAME REDIS_HOST REDIS_AUTH EXPLORER_AUTH EXPLORER_DELETE_AUTH
+echo "name=$K8S_NAME namespace=$K8S_NAMESPACE host=$REDIS_HOST require_auth=${REQUIRE_AUTH:-false} cache_browser_users=$([ -n "$EXPLORER_AUTH" ] && echo true || echo false)"

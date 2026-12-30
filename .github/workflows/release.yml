@@ -55,8 +55,15 @@ jobs:
           fi
           exit "$missing"
 
-  release:
+  # The worker compiled into the image: nothing is published when its tests fail.
+  worker:
     needs: preflight
+    uses: ./.github/workflows/worker.yml
+    permissions:
+      contents: read
+
+  release:
+    needs: [preflight, worker]
     uses: nullplatform/actions-nullplatform/.github/workflows/release-publish-oci.yml@v1
     with:
       image_name: agent-plugins/services/redis-k8s

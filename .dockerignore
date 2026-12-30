@@ -1,8 +1,16 @@
-# Only what the agent runs goes into the image.
-.git
-.github
-Dockerfile
-*.md
+# Only what the Dockerfile copies: the service and the worker's build inputs. Local files (node_modules, tests,
+# tofu state and variables, .env) and the publish stack stay out.
+*
+!redis-k8s
+!worker/package.json
+!worker/bun.lock
+!worker/.npmrc
+!worker/src
+redis-k8s/publish
 **/.terraform
-**/*.tfstate*
-mise.toml
+**/*.tfvars
+**/*.tfvars.json
+**/*.tfstate
+**/*.tfstate.*
+**/.env
+**/.env.*

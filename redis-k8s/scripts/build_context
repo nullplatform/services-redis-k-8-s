@@ -24,7 +24,7 @@ LINK_ID=$(echo "$CONTEXT" | jq -r '.link.id // empty')
 # The attributes this service writes itself never come from the action, not even on create
 # (a caller must not name an existing Deployment, its namespace or the password): they are
 # generated on create and read back from the stored service afterwards.
-OWNED='["resource_name","resource_namespace","redis_host","redis_auth","require_auth"]'
+OWNED='["resource_name","resource_namespace","redis_host","redis_auth","require_auth","explorer_auth","explorer_delete_auth"]'
 ATTRS=$(echo "$CONTEXT" | jq -c --argjson owned "$OWNED" '
   .service.attributes // {} | with_entries(select(.key as $k | $owned | index($k) | not))')
 
@@ -47,7 +47,7 @@ if [ "$IS_SERVICE_CREATE" = "false" ]; then
     die "could not parse the stored attributes of service $SERVICE_ID"
   # The action's attributes win (on update they carry the new size); the owned ones were
   # already dropped from them, so those come only from the stored service.
-  ATTRS=$(jq -cn --argjson stored "$STORED" --argjson action "$ATTRS" '$stored + $action')
+  ATTRS=$(printf '%s\n' "$STORED" "$ATTRS" | jq -cs '.[0] + .[1]')
 fi
 
 # require_auth is set on create and fixed afterwards.
@@ -61,12 +61,20 @@ else
 fi
 REDIS_AUTH=$(echo "$ATTRS" | jq -r '.redis_auth // empty')
 # It is rendered into the Secret manifest: only the alphanumeric form prepare_service generates.
-[ -z "$REDIS_AUTH" ] || [[ "$REDIS_AUTH" =~ ^[A-Za-z0-9]{16,128}$ ]] || die "the stored password has an unexpected format"
+PASSWORD_FORMAT='^[A-Za-z0-9]{16,128}$'
+[ -z "$REDIS_AUTH" ] || [[ "$REDIS_AUTH" =~ $PASSWORD_FORMAT ]] || die "the stored password has an unexpected format"
+# The passwords of the Cache browser's two Redis users; empty on an instance without them.
+EXPLORER_AUTH=$(echo "$ATTRS" | jq -r '.explorer_auth // empty')
+EXPLORER_DELETE_AUTH=$(echo "$ATTRS" | jq -r '.explorer_delete_auth // empty')
+for password in "$EXPLORER_AUTH" "$EXPLORER_DELETE_AUTH"; do
+  [ -z "$password" ] || [[ "$password" =~ $PASSWORD_FORMAT ]] || die "a stored Cache browser password has an unexpected format"
+done
 
 # Static configuration: values.yaml, overridable from the worker environment.
 K8S_NAMESPACE="${REDIS_K8S_NAMESPACE:-$(yq -r '.namespace // "redis"' "$VALUES_FILE")}"
 REDIS_IMAGE="${REDIS_K8S_IMAGE:-$(yq -r '.redis_image' "$VALUES_FILE")}"
 REDIS_PORT=$(yq -r '.redis_port // 6379' "$VALUES_FILE")
+EXPLORER_USERS=$(normalize_bool "${REDIS_K8S_EXPLORER_USERS:-$(yq -r '.explorer_users' "$VALUES_FILE")}")
 MAXMEMORY_POLICY=$(yq -r '.maxmemory_policy // "allkeys-lru"' "$VALUES_FILE")
 CPU_REQUEST=$(yq -r '.cpu_request // "50m"' "$VALUES_FILE")
 MEMORY_REQUEST=$(yq -r '.memory_request // "64Mi"' "$VALUES_FILE")
@@ -104,7 +112,7 @@ OUTPUT_DIR="${TMPDIR:-/tmp}/redis-k8s/${SERVICE_ID}/${ACTION_ID:-local}"
 mkdir -p "$OUTPUT_DIR"
 
 export SERVICE_ID SERVICE_SLUG ACTION_ID LINK_ID ATTRS OUTPUT_DIR
-export REQUIRE_AUTH REDIS_AUTH SIZE
+export REQUIRE_AUTH REDIS_AUTH SIZE EXPLORER_USERS EXPLORER_AUTH EXPLORER_DELETE_AUTH
 export K8S_NAMESPACE K8S_NAME REDIS_HOST REDIS_IMAGE REDIS_PORT MAXMEMORY_POLICY
 export CPU_REQUEST CPU_LIMIT MEMORY_REQUEST MEMORY_LIMIT MAXMEMORY
 

@@ -1,0 +1,31 @@
+name: worker
+
+# The image's worker (worker/) and the service's scripts it tests: on every pull request, and before a release
+# publishes the image (release.yml).
+on:
+  pull_request:
+    branches:
+      - main
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: worker
+    steps:
+      - uses: actions/checkout@v7
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+      - run: bun install --frozen-lockfile
+      # Redis, Valkey 8 and 9, and Redis with TLS, in Docker, started as the service's manifest starts them.
+      - run: bun dev/caches.ts up
+      - run: bun run test
+      - run: bun run test:binary
+      - run: bun run typecheck
+      - run: bun run lint

@@ -1,0 +1,125 @@
+#!/bin/bash
+# Adds the Cache browser's two users to a running instance, and changes nothing else in its pod: not the
+# image, nor the size. Redis restarts once, with an empty cache. An instance that has them is left as it is.
+#
+# The pod is replaced and not doubled (Recreate), so everything that can be known is checked before it is
+# touched, and a pod that does not start is put back as it was: by this run or, if it stops before, by the next.
+set -euo pipefail
+# shellcheck source=lib
+source "$SERVICE_PATH/scripts/lib"
+
+refuse() {
+  echo "ERROR: $*: nothing was changed" >&2
+  exit 1
+}
+
+[ "${EXPLORER_USERS:-false}" = "true" ] || refuse "this installation does not use the Cache browser's users (explorer_users in values.yaml, REDIS_K8S_EXPLORER_USERS)"
+[ -n "${K8S_NAME:-}" ] || refuse "the service has no resource_name; was it created?"
+if [ "${REQUIRE_AUTH:-false}" = "true" ] && [ -z "${REDIS_AUTH:-}" ]; then
+  refuse "the service requires a password and does not have it stored"
+fi
+assert_own_instance
+DEPLOYMENT=$(live_deployment)
+[ -n "$DEPLOYMENT" ] || refuse "there is no deployment/$K8S_NAME in $K8S_NAMESPACE"
+
+SECRET=$(kubectl get secret "$K8S_NAME" -n "$K8S_NAMESPACE" --ignore-not-found=true -o json)
+EXPLORER_AUTH=$(secret_value "$SECRET" explorer-password)
+EXPLORER_DELETE_AUTH=$(secret_value "$SECRET" explorer-delete-password)
+
+# On the Deployment while the users are being added, so that a run that finds a pod that does not start knows
+# whether they are why. It is not in the pod: writing it restarts nothing.
+MARK="nullplatform.com/cache-browser-enabling"
+
+wait_ready() {
+  kubectl rollout status "deployment/$K8S_NAME" -n "$K8S_NAMESPACE" --timeout=180s
+}
+patch_pod() {
+  kubectl patch deployment "$K8S_NAME" -n "$K8S_NAMESPACE" --type=json -p "$1"
+}
+
+# Takes the users out of the Deployment as it is now, and nothing else, and says how that went. It ends the action.
+put_back() {
+  local change
+  echo "Redis did not start with the Cache browser's users: putting deployment/$K8S_NAME back as it was" >&2
+  if ! change=$(live_deployment | jq -ce --arg mark "$MARK" '
+    (.spec.template.spec.containers | map(.name) | index("redis")) as $at
+    | .spec.template.spec.containers[$at] as $redis
+    | "/spec/template/spec/containers/\($at)" as $path
+    | ($redis.env // [] | map(select(.name | IN("EXPLORER_PASSWORD_SHA256", "EXPLORER_DELETE_PASSWORD_SHA256") | not))) as $env
+    | [
+        {op: "test", path: "\($path)/args", value: $redis.args},
+        {op: "replace", path: "\($path)/args", value: [$redis.args[0] | sub(" --user cache-browser on .*(?= --maxmemory )"; "")]},
+        (if $env == [] then {op: "remove", path: "\($path)/env"} else {op: "replace", path: "\($path)/env", value: $env} end),
+        (.metadata.annotations // {} | select(has($mark)) | {op: "remove", path: "/metadata/annotations/\($mark | sub("/"; "~1"))"})
+      ]') || ! patch_pod "$change"; then
+    echo "ERROR: deployment/$K8S_NAME could not be put back, and Redis does not start. Run this action again, or run: kubectl rollout undo deployment/$K8S_NAME -n $K8S_NAMESPACE" >&2
+  elif wait_ready; then
+    echo "ERROR: the Cache browser's users were not added; $K8S_NAME runs as before, with an empty cache" >&2
+  else
+    echo "ERROR: the Cache browser's users were not added. deployment/$K8S_NAME was put back as it was, and Redis is not ready yet. See why with: kubectl describe pod -n $K8S_NAMESPACE -l app.kubernetes.io/instance=$K8S_NAME" >&2
+  fi
+  exit 1
+}
+
+if deployment_has_users "$DEPLOYMENT"; then
+  if [ -z "$EXPLORER_AUTH" ] || [ -z "$EXPLORER_DELETE_AUTH" ]; then
+    refuse "$K8S_NAME has the users and its Secret does not have their passwords"
+  fi
+  MARKED=$(printf '%s' "$DEPLOYMENT" | jq -r --arg mark "$MARK" '.metadata.annotations // {} | has($mark)')
+  # An earlier run may have stopped before the new pod was ready, or before the passwords were stored.
+  if ! wait_ready; then
+    [ "$MARKED" != "true" ] || put_back
+    refuse "Redis is not ready in $K8S_NAME, which already had the Cache browser's users (kubectl describe pod -n $K8S_NAMESPACE -l app.kubernetes.io/instance=$K8S_NAME says why)"
+  fi
+else
+  # Settled, so that what is asked below is asked of the pod this Deployment describes.
+  printf '%s' "$DEPLOYMENT" | jq -e '.status.observedGeneration == .metadata.generation
+    and .status.updatedReplicas == 1 and .status.replicas == 1 and .status.availableReplicas == 1' >/dev/null ||
+    refuse "Redis is not up and settled in deployment/$K8S_NAME"
+  # The version that runs, from the program itself: a tag may not say it.
+  VERSION=$(kubectl exec -n "$K8S_NAMESPACE" "deployment/$K8S_NAME" -c redis -- redis-server --version) ||
+    refuse "could not ask $K8S_NAME for its Redis version"
+  [[ "$VERSION" =~ v=([0-9]{1,3})\.([0-9]{1,3}) ]] || refuse "could not read the Redis version of $K8S_NAME"
+  takes_users "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" ||
+    refuse "$K8S_NAME runs Redis ${BASH_REMATCH[1]}.${BASH_REMATCH[2]} and the Cache browser's users need 7.2 or later"
+
+  # The pod's own command with the users in it, where the manifest puts them, so that the next update
+  # renders the same pod. Only the redis container, and only if its command is the service's.
+  CHANGE=$(printf '%s' "$DEPLOYMENT" | jq -c --arg users "$(printf '%s' "$EXPLORER_USER_ARGS" | tr -s ' \n' ' ')" --arg secret "$K8S_NAME" --arg mark "$MARK" '
+    (.spec.template.spec.containers | map(.name) | index("redis")) as $at
+    | .spec.template.spec.containers[$at] as $redis
+    | "/spec/template/spec/containers/\($at)" as $path
+    | "^exec redis-server(?<auth> --requirepass \"\\$REDIS_PASSWORD\")?(?= --maxmemory )" as $command
+    | def from_secret($name; $key): {name: $name, valueFrom: {secretKeyRef: {name: $secret, key: $key}}};
+    if ($redis.args | length) == 1 and ($redis.args[0] | test($command)) then
+      [
+        {op: "test", path: "/metadata/resourceVersion", value: .metadata.resourceVersion},
+        {op: "replace", path: "\($path)/args", value: [$redis.args[0] | sub($command; "exec redis-server\(.auth // "")\($users)")]},
+        {op: "add", path: "\($path)/env", value: (($redis.env // []) + [
+          from_secret("EXPLORER_PASSWORD_SHA256"; "explorer-password-sha256"),
+          from_secret("EXPLORER_DELETE_PASSWORD_SHA256"; "explorer-delete-password-sha256")])},
+        (if .metadata.annotations then {op: "add", path: "/metadata/annotations/\($mark | sub("/"; "~1"))", value: "true"}
+          else {op: "add", path: "/metadata/annotations", value: {($mark): "true"}} end)
+      ]
+    else empty end')
+  [ -n "$CHANGE" ] || refuse "the command of deployment/$K8S_NAME is not the one this service gives it"
+
+  # The Secret first: the pod does not start without it, and nothing reads these two keys until it does.
+  # Those of a run that stopped here are used again.
+  [ -n "$EXPLORER_AUTH" ] || EXPLORER_AUTH=$(new_password)
+  [ -n "$EXPLORER_DELETE_AUTH" ] || EXPLORER_DELETE_AUTH=$(new_password)
+  apply_secret
+
+  patch_pod "$CHANGE"
+  MARKED=true
+  wait_ready || put_back
+fi
+
+# The pod starts with them: from here on, one that does not has another reason.
+if [ "$MARKED" = "true" ]; then
+  kubectl annotate deployment "$K8S_NAME" -n "$K8S_NAMESPACE" "$MARK-"
+fi
+
+READ="$EXPLORER_AUTH" DELETE="$EXPLORER_DELETE_AUTH" jq -n '{explorer_auth: $ENV.READ, explorer_delete_auth: $ENV.DELETE}' | store_attributes
+np service action update --results "$(jq -n --arg status "$K8S_NAME has the Cache browser's users" '{status: $status}')" >/dev/null
+echo "Cache browser enabled on $K8S_NAME"

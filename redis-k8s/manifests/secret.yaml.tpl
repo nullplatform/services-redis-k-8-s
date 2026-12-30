@@ -11,4 +11,4 @@ metadata:
     nullplatform.com/service-id: "${SERVICE_ID}"
 type: Opaque
 stringData:
-  redis-password: "${REDIS_AUTH}"
+${SECRET_DATA}

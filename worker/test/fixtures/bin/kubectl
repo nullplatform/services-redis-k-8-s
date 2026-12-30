@@ -1,0 +1,93 @@
+#!/usr/bin/env bun
+/**
+ * In place of kubectl, for the service's scripts: a cluster of one instance, kept in $KUBECTL_LOG/cluster.json.
+ * A change of the pod's template is a restart. `fails` names the calls to refuse ("patch deployment"), `dies` the
+ * one at which the script itself is stopped. A pod with the Cache browser's users does not start on a `version`
+ * older than 7.2, nor with `usersFail`, and none does with `down`.
+ */
+import { appendFileSync, copyFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { basename, join } from "node:path";
+import { parseAllDocuments } from "yaml";
+
+const log = process.env.KUBECTL_LOG;
+const args = process.argv.slice(2);
+appendFileSync(join(log, "calls"), `${args.join(" ")}\n`);
+const at = join(log, "cluster.json");
+const cluster = existsSync(at) ? JSON.parse(readFileSync(at, "utf8")) : {};
+cluster.restarts ??= 0;
+const end = (code, text = "") => {
+  writeFileSync(at, JSON.stringify(cluster));
+  if (text) process.stdout.write(text);
+  process.exit(code);
+};
+const call = args.slice(0, 2).join(" ");
+if (cluster.fails?.includes(call)) end(1);
+if (cluster.dies === call) {
+  delete cluster.dies;
+  process.kill(process.ppid, "SIGKILL");
+  end(1);
+}
+
+const starts = () => {
+  const [major, minor] = (cluster.version ?? "8.10.0").split(".").map(Number);
+  if (cluster.down) return false;
+  return !JSON.stringify(cluster.deployment).includes("--user cache-browser") || (!cluster.usersFail && (major > 7 || (major === 7 && minor >= 2)));
+};
+/** The Deployment takes this spec; the pod is replaced when its template is another. */
+const settle = (spec) => {
+  const { deployment } = cluster;
+  if (!Bun.deepEquals(deployment.spec?.template, spec.template)) cluster.restarts += 1;
+  deployment.spec = spec;
+  deployment.metadata.generation = (deployment.metadata.generation ?? 0) + 1;
+  deployment.metadata.resourceVersion = String(Number(deployment.metadata.resourceVersion ?? 0) + 1);
+  deployment.status = { observedGeneration: deployment.metadata.generation, replicas: 1, updatedReplicas: 1, ...(starts() ? { availableReplicas: 1 } : {}) };
+};
+
+if (call === "apply -f") {
+  copyFileSync(args[2], join(log, basename(args[2])));
+  for (const document of parseAllDocuments(readFileSync(args[2], "utf8")).map((parsed) => parsed.toJS())) {
+    if (cluster.fails?.includes(`apply ${document.kind}`)) end(1);
+    if (document.kind === "Secret") {
+      cluster.secret = { ...cluster.secret, ...document.stringData };
+      cluster.secretLabels = document.metadata.labels;
+    }
+    if (document.kind === "Service") cluster.serviceLabels = document.metadata.labels;
+    if (document.kind === "Deployment") {
+      cluster.deployment ??= { metadata: document.metadata };
+      settle(document.spec);
+    }
+  }
+} else if (args[0] === "get" && args.at(-1).startsWith("jsonpath={.metadata.name}=")) {
+  const labels = { deployment: cluster.deployment?.metadata.labels, service: cluster.serviceLabels, secret: cluster.secretLabels }[args[1]];
+  end(0, labels ? `${args[2]}=${labels["nullplatform.com/service-id"] ?? ""}` : "");
+} else if (call === "get secret" && cluster.secret) {
+  end(0, JSON.stringify({ data: Object.fromEntries(Object.entries(cluster.secret).map(([key, value]) => [key, btoa(value)])) }));
+} else if (call === "get deployment" && cluster.deployment) {
+  end(0, JSON.stringify(cluster.deployment));
+} else if (call === "patch secret") {
+  if (args[args.indexOf("--type=merge") + 1] !== "--patch-file") end(1);
+  cluster.secret = { ...cluster.secret, ...JSON.parse(readFileSync(args.at(-1), "utf8")).stringData };
+} else if (call === "annotate deployment") {
+  delete cluster.deployment.metadata.annotations?.[args.at(-1).slice(0, -1)];
+} else if (call === "patch deployment") {
+  const next = structuredClone(cluster.deployment);
+  for (const { op, path, value } of JSON.parse(args[args.indexOf("-p") + 1])) {
+    const keys = path.split("/").slice(1).map((key) => key.replaceAll("~1", "/").replaceAll("~0", "~"));
+    const last = keys.pop();
+    const target = keys.reduce((node, key) => node[key], next);
+    if (op === "test" ? !Bun.deepEquals(target[last], value) : op !== "add" && !(last in target)) end(1);
+    if (op === "remove") delete target[last];
+    else if (op !== "test") target[last] = value;
+  }
+  cluster.deployment.metadata = next.metadata;
+  settle(next.spec);
+} else if (call === "rollout status") {
+  end(starts() ? 0 : 1);
+} else if (args[0] === "delete") {
+  for (const kept of ["deployment", "secret", "secretLabels", "serviceLabels"]) delete cluster[kept];
+} else if (call === "get pod") {
+  end(0, cluster.deployment ? `${cluster.deployment.metadata.name}-0` : "");
+} else if (args[0] === "exec") {
+  end(0, `Redis server v=${cluster.version ?? "8.10.0"} sha=00000000:0 malloc=jemalloc-5.3.0 bits=64\n`);
+}
+end(0);

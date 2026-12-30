@@ -1,0 +1,152 @@
+#!/bin/bash
+# What more than one script needs (sourced, not run): the instance's Secret, and the Cache browser's users.
+
+new_password() {
+  (set +o pipefail; LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 32)
+}
+
+# render TEMPLATE FILE. Replaces only the ${VAR} names listed here; anything else is left as is and caught below.
+# shellcheck disable=SC2016  # a literal "${" is what we look for
+PLACEHOLDER='\${'
+render() {
+  awk '
+  BEGIN {
+    n = split("K8S_NAME K8S_NAMESPACE SERVICE_ID SECRET_DATA REDIS_IMAGE REDIS_PORT MAXMEMORY MAXMEMORY_POLICY CPU_REQUEST CPU_LIMIT MEMORY_REQUEST MEMORY_LIMIT REDIS_AUTH_ARGS REDIS_AUTH_ENV REDIS_USER_ARGS", vars, " ")
+  }
+  {
+    for (i = 1; i <= n; i++) {
+      gsub("\\$\\{" vars[i] "\\}", ENVIRON[vars[i]])
+    }
+    print
+  }' "$1" > "$2"
+  # "$REDIS_PASSWORD" and the like (no braces) are left for the container shell on purpose.
+  if grep -q "$PLACEHOLDER" "$2"; then
+    echo "ERROR: unreplaced placeholders in $(basename "$1"):" >&2
+    grep -n "$PLACEHOLDER" "$2" >&2
+    exit 1
+  fi
+}
+
+sha256_of() {
+  printf '%s' "$1" | sha256sum | cut -d ' ' -f 1
+}
+
+# Writes the instance's Secret, when it has any password. The pod reads it when it starts: on its own this
+# restarts nothing. The Cache browser's keys go apart from the manifest: `kubectl apply` would leave a copy of
+# them in an annotation. With each password goes its SHA-256, the only form of it the pod gets.
+apply_secret() {
+  local rendered="$OUTPUT_DIR/manifests/secret.yaml" read_sha256 delete_sha256
+  SECRET_DATA=""
+  [ "${REQUIRE_AUTH:-false}" != "true" ] || SECRET_DATA="  redis-password: \"${REDIS_AUTH}\""$'\n'
+  if [ -z "$SECRET_DATA" ]; then
+    [ -n "${EXPLORER_AUTH:-}" ] || return 0
+    SECRET_DATA="  {}"
+  fi
+  # shellcheck disable=SC2090  # exported for awk's ENVIRON, never word-split by this shell
+  export K8S_NAME K8S_NAMESPACE SERVICE_ID SECRET_DATA
+  mkdir -p "$OUTPUT_DIR/manifests"
+  render "$SERVICE_PATH/manifests/secret.yaml.tpl" "$rendered"
+  kubectl apply -f "$rendered"
+  rm -f "$rendered"
+  [ -n "${EXPLORER_AUTH:-}" ] || return 0
+  read_sha256=$(sha256_of "$EXPLORER_AUTH")
+  delete_sha256=$(sha256_of "$EXPLORER_DELETE_AUTH")
+  READ="$EXPLORER_AUTH" READ_SHA256="$read_sha256" DELETE="$EXPLORER_DELETE_AUTH" DELETE_SHA256="$delete_sha256" jq -n '{stringData: {
+      "explorer-password": $ENV.READ, "explorer-password-sha256": $ENV.READ_SHA256,
+      "explorer-delete-password": $ENV.DELETE, "explorer-delete-password-sha256": $ENV.DELETE_SHA256}}' |
+    kubectl patch secret "$K8S_NAME" -n "$K8S_NAMESPACE" --type=merge --patch-file /dev/stdin
+}
+
+# store_attributes, with a JSON object on its input: as attributes of the service. The CLI takes a file whose
+# name ends in .json, so that no password is an argument of it.
+store_attributes() {
+  local dir status=0
+  # Readable by this user alone.
+  dir=$(mktemp -d)
+  jq '{attributes: .}' >"$dir/body.json" || status=$?
+  [ "$status" -ne 0 ] || np service patch --id "$SERVICE_ID" --body "$dir/body.json" >/dev/null || status=$?
+  rm -rf "$dir"
+  return "$status"
+}
+
+# The Cache browser's two users are arguments of redis-server: adding or removing them changes the pod, which
+# restarts Redis and empties the cache. So what an instance has is read from its Deployment, and nowhere else.
+#
+# Their names are in worker/src/connection.ts: one only reads and one only deletes. The application's user is
+# not changed. Command rules, tested in worker/test/limits.test.ts: the subcommand ones need Redis 7.2 or
+# later, and an older one does not start with them. Each takes its password as `#<SHA-256>`: an argument can be
+# read by whoever sees the pod's processes, and that is not enough to connect.
+# shellcheck disable=SC2016,SC2034  # expanded by the container's shell; used by the scripts that source this
+EXPLORER_USER_ARGS=' --user cache-browser on "#$EXPLORER_PASSWORD_SHA256" "~*" -@all
+              +scan +type +ttl +pttl +strlen +getrange +hlen +hscan +hstrlen +hmget +llen +lrange +scard +sscan
+              +zcard +zrange +xlen +xrange "+memory|usage"
+              "+object|encoding" "+object|idletime" "+object|freq"
+              +info +dbsize +ping +hello +auth
+              "+client|no-touch" "+client|setname" "+client|setinfo"
+              --user cache-browser-delete on "#$EXPLORER_DELETE_PASSWORD_SHA256" "~*" -@all
+              +type +unlink +ping +hello +auth
+              "+client|no-touch" "+client|setname" "+client|setinfo"'
+
+# The instance's Deployment as JSON; nothing when there is none.
+live_deployment() {
+  kubectl get deployment "$K8S_NAME" -n "$K8S_NAMESPACE" --ignore-not-found=true -o json
+}
+
+# Stops when what has the instance's name in the cluster belongs to another service. The name and the namespace are
+# read from the service's attributes, and whoever edits the service can write another instance's there. So this
+# goes before anything is changed, and before the Secret is read. One that is not there belongs to nobody.
+# Every version of this service labels the three with the full id of the service they were created for.
+assert_own_instance() {
+  local kind found owner
+  for kind in deployment service secret; do
+    # The name and the label alone: kubectl gets the whole object, and nothing else of a Secret is kept or printed.
+    found=$(kubectl get "$kind" "$K8S_NAME" -n "$K8S_NAMESPACE" --ignore-not-found=true \
+      -o 'jsonpath={.metadata.name}={.metadata.labels.nullplatform\.com/service-id}') || {
+      echo "ERROR: could not check which service $kind/$K8S_NAME in $K8S_NAMESPACE belongs to: nothing was changed" >&2
+      exit 1
+    }
+    [ -n "$found" ] || continue
+    owner="${found#*=}"
+    [ "$owner" != "$SERVICE_ID" ] || continue
+    if [ -n "$owner" ]; then
+      echo "ERROR: $kind/$K8S_NAME in $K8S_NAMESPACE belongs to another service (its label nullplatform.com/service-id), not to $SERVICE_ID: nothing was changed. Check resource_name and resource_namespace in the service's attributes" >&2
+    else
+      echo "ERROR: $kind/$K8S_NAME in $K8S_NAMESPACE has no label nullplatform.com/service-id, which this service puts on all it creates: nothing was changed. If it belongs to $SERVICE_ID, add the label and run this action again" >&2
+    fi
+    exit 1
+  done
+}
+
+# deployment_has_users DEPLOYMENT_JSON
+deployment_has_users() {
+  printf '%s' "$1" | jq -e '[.spec.template.spec.containers[] | select(.name == "redis") | .args[]? | contains("--user cache-browser ")] | any' >/dev/null
+}
+
+deployment_image() {
+  printf '%s' "$1" | jq -r '.spec.template.spec.containers[] | select(.name == "redis") | .image'
+}
+
+# secret_value SECRET_JSON KEY: empty when it is not there.
+secret_value() {
+  printf '%s' "$1" | jq -r --arg key "$2" '.data[$key] // empty | @base64d'
+}
+
+# takes_users MAJOR MINOR: whether that Redis or Valkey starts with the users.
+takes_users() {
+  [ "$1" -gt 7 ] || { [ "$1" -eq 7 ] && [ "$2" -ge 2 ]; }
+}
+
+# image_takes_users IMAGE: only when its tag says a version that does. A tag that says none (latest, 7, a
+# digest alone) is a no: finding out by starting it would leave the application without Redis.
+image_takes_users() {
+  local name="${1%%@*}" tag
+  tag="${name##*/}"
+  case "$tag" in *:*) tag="${tag##*:}" ;; *) return 1 ;; esac
+  if [[ "$tag" =~ ^v?([0-9]{1,3})\.([0-9]{1,3})([.-]|$) ]]; then
+    takes_users "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
+  elif [[ "$tag" =~ ^v?([0-9]{1,3})(-|$) ]]; then
+    takes_users "${BASH_REMATCH[1]}" 0
+  else
+    return 1
+  fi
+}

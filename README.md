@@ -15,7 +15,8 @@ secret `<SLUG>_REDIS_AUTH`, where `<SLUG>` is the service's slug in upper case.
 | Password | **Require password** (default on): a random 32-character password in a Kubernetes Secret, passed to `redis-server` from the Secret and stored as a secret service attribute. Fixed after creation |
 | Placement | Namespace `redis` by default (created if missing), configurable per organization. Resources are named `redis-<instance slug>-<service id prefix>` and labelled `nullplatform.com/service-id` |
 | Hardening | Non-root (uid 999), read-only root filesystem, all capabilities dropped, no service account token |
-| Day-2 actions | **Purge Cache** (`FLUSHALL`) and **Restart Instance** (rollout restart) |
+| Day-2 actions | **Purge Cache** (`FLUSHALL`), **Restart Instance** (rollout restart) and **Enable Cache Browser** (below) |
+| Cache browser | Search, read and delete keys from the dashboard, with Redis users of its own. See [Cache browser](#cache-browser) |
 | Delete | Refused while applications are still linked; removes the Deployment, Service and Secret, keeps the namespace |
 
 ## Links
@@ -33,33 +34,63 @@ delivers `ORDERS_CACHE_REDIS_HOST`, and two Redis services linked to one applica
 
 The application must run in the **same cluster** as the instance: the host is a cluster-internal DNS name.
 
+## Cache browser
+
+The image also holds the worker that lets the dashboard look into an instance through its link
+([`worker/`](./worker/README.md)). It connects with two Redis users of its own, one that only reads and one that only
+deletes; the application's password and variables are the same with or without it.
+
+- **A new instance** has the two users from its creation, when the tag of its image says Redis 7.2 or later. With a tag
+  that says no version (`latest`, `7`, a digest alone) it is created without them.
+- **An instance created before** gets them from its **Enable Cache Browser** action. The users are arguments of
+  `redis-server`, so the action **restarts Redis and empties the cache**, once. Run it in a quiet moment; running it again
+  changes nothing.
+
+The action changes nothing else in the pod, neither the image nor the size. Before touching it, it asks the running
+Redis for its version, and refuses if it is older than 7.2, if Redis is not up, or if `explorer_users` is off. If Redis
+does not start with the users, the pod is put back as it was, with an empty cache. If the action is stopped half way, run
+it again: it finishes, or puts the pod back if Redis did not start.
+
+An update or a size change never adds or removes the users. On an instance that has them, an update to an image whose tag
+does not say Redis 7.2 or later is refused before anything changes: that Redis would not start.
+
+Installing the browser takes a second pin of this image, its settings and the link's action specifications: see
+[`worker/README.md`](./worker/README.md).
+
 ## Layout
 
 ```
 redis-k8s/
   entrypoint/   entrypoint (agent calls it), service and link (route an action to its workflow)
   workflows/    one YAML per action: create, update, delete, read, link, link-update, unlink,
-                purge-cache, restart-instance
-  scripts/      the steps the workflows run (context, render + apply, outputs, day-2)
+                purge-cache, restart-instance, enable-cache-browser
+  scripts/      the steps the workflows run (context, render + apply, outputs, day-2), and lib, what they share
   manifests/    Deployment + Service and Secret templates
-  specs/        service-spec.json.tpl, links/connect.json.tpl and actions/*.json.tpl
+  specs/        service-spec.json.tpl, links/connect.json.tpl, actions/*.json.tpl, and the Cache browser's
+                link actions in links/connect/actions/*.json.tpl
   publish/      publishes the service as the package np-redis-k8s (release workflow only)
   values.yaml   static configuration: namespace, image, sizes
-Dockerfile      worker image: worker-bridge + kubectl + yq + this service
+worker/         the image's worker: the Cache browser, and the bash entrypoint for everything else
+Dockerfile      worker image: worker-bridge's runtime + worker/ + kubectl + yq + this service
 mise.toml       run it on your machine as a package (`np package run`)
 ```
 
 A custom action slug `foo` runs `workflows/foo.yaml`.
 
+Every action that changes something in the cluster first checks that what has the instance's name is labelled with the
+service's own id (`nullplatform.com/service-id`), and stops without changing anything when it is not. Every version of
+this service has put that label.
+
 ## Configuration
 
-[`values.yaml`](./redis-k8s/values.yaml) holds the defaults. Two of them can be overridden from the worker's
+[`values.yaml`](./redis-k8s/values.yaml) holds the defaults. Three of them can be overridden from the worker's
 environment, so an organization adapts the service without forking it:
 
 | Variable | Default | Purpose |
 | :---- | :---- | :---- |
-| `REDIS_K8S_NAMESPACE` | `redis` | Namespace for new instances. Existing instances keep theirs (stored as `resource_namespace`) |
+| `REDIS_K8S_NAMESPACE` | `redis` | Namespace for new instances. Existing instances keep theirs (stored as `resource_namespace`). With the Cache browser, its pin needs to know both: `CACHE_BROWSER_NAMESPACES` in [`worker/README.md`](./worker/README.md) |
 | `REDIS_K8S_IMAGE` | `redis:8.10.0-alpine3.23` | Redis image for new instances and the next update of existing ones. Mirror it to a private registry here if the cluster cannot pull from Docker Hub |
+| `REDIS_K8S_EXPLORER_USERS` | `true` | Whether new instances get the Cache browser's users, and Enable Cache Browser may add them |
 
 To change the sizes, fork the repository and edit `tiers` in `values.yaml` and the table in the service spec.
 
@@ -88,7 +119,7 @@ Prerequisites:
 - The worker runs with the agent's Kubernetes identity, which needs: `get`/`create` on `namespaces`
   (only the first time, when the namespace does not exist), and in the Redis namespace `get`, `create`,
   `patch`, `delete` on `deployments`, `services` and `secrets`, `get`/`list`/`watch` on `pods` and
-  `replicasets` (rollout status), and `create` on `pods/exec` (Purge Cache). Pre-create the namespace to
+  `replicasets` (rollout status), and `create` on `pods/exec` (Purge Cache, Enable Cache Browser). Pre-create the namespace to
   drop the cluster-wide permission.
 
 ## Local testing
@@ -159,6 +190,7 @@ it: the release publishes the image and registers the artifact.
 | branch-validation | PR | branch named `feat/…`, `fix/…`, `chore/…` |
 | conventional-commit | PR | commit messages (release-please reads them) |
 | shellcheck | PR | every bash script |
+| worker | PR, and before a release | `worker/`: tests against Redis and Valkey in Docker, typecheck, lint |
 | trivy | PR | IaC misconfiguration and image scan, to the Security tab |
 | beta | PR (opened, push, reopened) | publish-test-image-oci: pushes `beta/<image>:test-<branch>-<short sha>` and registers it as a nullplatform artifact |
 | release | push to `main` | release-please → build and push `vX.Y.Z` and `latest` to ECR Public → nullplatform artifact → GitHub release |
